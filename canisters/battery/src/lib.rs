@@ -189,6 +189,7 @@ mod tests {
             min_cycles: Nat::from(1_000u64),
             top_up: TopUpRule::TargetBalance(Nat::from(5_000u64)),
             fetcher: BalanceFetcher::StatusProxy(Principal::from_slice(&[8, 8, 8])),
+            max_cycles_per_window: None,
         };
         validate_target(&config).unwrap();
     }

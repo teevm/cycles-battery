@@ -38,7 +38,7 @@ Initial production targets:
 Two canisters ship from this repo:
 
 - **`battery`**: registers targets, stores funding rules in stable memory, runs a timer, and deposits cycles. Controllers can register, update, remove, pause, resume, and change battery config. Anyone can call the `status` query.
-- **`status_proxy`**: forwards `canister_status` and `canister_status_batch` to the management canister. It has no upgrade, stop, delete, settings, or funding methods. After the module hash is verified, remove every controller.
+- **`status_proxy`**: forwards `canister_status` and `canister_status_batch` to the management canister. It has no upgrade, stop, delete, settings, or funding methods. Optional init args `allowed_callers` restrict who may query status. After the module hash is verified, remove every controller.
 
 `canfund`'s `FetchCyclesBalanceFromCanisterStatus` reads the management-canister `canister_status` shape. Direct mode calls `aaaaa-aa`. Proxy mode calls a configured proxy (this repo's `status_proxy`, or an existing blackhole such as `e3mmv-5qaaa-aaaah-aadma-cai`) with the same method and argument.
 
@@ -75,7 +75,7 @@ A blackholed proxy that is also a controller of a target can still read status, 
 
 If the **target** is later blackholed with zero controllers, the proxy loses controller access. Set the target's `status_visibility` to `public` (or list the proxy as a status viewer) **before** removing the last controller. Monitoring then continues through the same proxy.
 
-Anyone who can call the proxy can read the proxied canister's status, including cycle balance, memory, and environment-variable values. That is the same disclosure as the public IC blackhole.
+If `allowed_callers` is empty, anyone who can call the proxy can read the proxied canister's status, including cycle balance, memory, and environment-variable values, and those calls burn proxy cycles. Before blackholing, pass `allowed_callers = [battery_canister_id]` so only the battery can query status. An empty allowlist remains open for local testing.
 
 ## Reproducible `status_proxy` build and blackhole
 
@@ -91,7 +91,7 @@ Record the printed `status_proxy.wasm` SHA-256. After deploy:
 icp canister status status_proxy -e ic
 ```
 
-Confirm the module hash equals the SHA-256 of the locally built wasm (the IC stores the hash of the installed module bytes). Then blackhole the proxy:
+Confirm the module hash equals the SHA-256 of the locally built wasm (the IC stores the hash of the installed module bytes). Deploy `battery` first, then install `status_proxy` with `allowed_callers = [battery_id]`. Fund the proxy, and if the battery should keep topping the proxy up after blackholing, set the proxy `status_visibility` to `public` first. Then blackhole the proxy:
 
 ```bash
 icp canister settings update status_proxy -e ic --remove-all-controllers
@@ -130,15 +130,19 @@ Local network:
 
 ```bash
 icp network start -d
-icp deploy status_proxy battery
+icp deploy battery
+icp deploy status_proxy --args "(opt record { allowed_callers = vec { principal \"$(icp canister id battery)\" } })"
 icp canister top-up battery --amount 5t
+icp canister top-up status_proxy --amount 1t
 ```
 
 Mainnet (do not run from this change; production deploy is out of scope here):
 
 ```bash
-icp deploy -e ic status_proxy battery
+icp deploy -e ic battery
+icp deploy -e ic status_proxy --args "(opt record { allowed_callers = vec { principal \"$(icp canister id battery -e ic)\" } })"
 icp canister top-up battery -n ic --amount 5t
+icp canister top-up status_proxy -n ic --amount 1t
 ```
 
 Upgrade the battery (stable memory keeps targets, rules, pause state, last observations, and recent errors):
@@ -161,6 +165,7 @@ icp canister call battery register_target '(
     min_cycles = 1_000_000_000_000 : nat;
     top_up = variant { TargetBalance = 3_000_000_000_000 : nat };
     fetcher = variant { StatusProxy = principal "<status_proxy_id>" };
+    max_cycles_per_window = opt record { max_cycles = 5_000_000_000_000 : nat; window_seconds = 86400 : nat64 };
   }
 )' -e ic
 
@@ -171,6 +176,7 @@ icp canister call battery register_target '(
     min_cycles = 1_000_000_000_000 : nat;
     top_up = variant { TargetBalance = 3_000_000_000_000 : nat };
     fetcher = variant { StatusProxy = principal "<status_proxy_id>" };
+    max_cycles_per_window = opt record { max_cycles = 5_000_000_000_000 : nat; window_seconds = 86400 : nat64 };
   }
 )' -e ic
 
@@ -181,6 +187,21 @@ icp canister call battery register_target '(
     min_cycles = 500_000_000_000 : nat;
     top_up = variant { TargetBalance = 2_000_000_000_000 : nat };
     fetcher = variant { StatusProxy = principal "<status_proxy_id>" };
+    max_cycles_per_window = opt record { max_cycles = 3_000_000_000_000 : nat; window_seconds = 86400 : nat64 };
+  }
+)' -e ic
+
+# Keep the proxy itself funded. DirectManagement works because the battery
+# controller can read the proxy status; after the proxy is blackholed, give it
+# public status visibility or register it through another readable path.
+icp canister call battery register_target '(
+  record {
+    canister_id = principal "<status_proxy_id>";
+    poll_interval_secs = 3600 : nat64;
+    min_cycles = 200_000_000_000 : nat;
+    top_up = variant { TargetBalance = 1_000_000_000_000 : nat };
+    fetcher = variant { DirectManagement };
+    max_cycles_per_window = null;
   }
 )' -e ic
 
@@ -202,4 +223,4 @@ Public query: `status` returns the battery cycle balance, paused flag, config, e
 
 `wallet_receive` accepts cycles attached to the call. Day-to-day funding is `icp canister top-up battery --amount <cycles>`.
 
-If the battery balance cannot cover a top-up while keeping `min_battery_cycles` in reserve, the round records an error and leaves the target unchanged. Unreachable targets likewise record an error and do not stop the timer.
+If the battery balance cannot cover a top-up while keeping `min_battery_cycles` in reserve, the round records an error and leaves the target unchanged. Unreachable targets likewise record an error and do not stop the timer. Optional `max_cycles_per_window` clamps or skips deposits so one target cannot drain a shared battery down to the reserve.

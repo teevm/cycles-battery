@@ -5,23 +5,91 @@
 //! `canister_status` record. There are no upgrade, stop, delete, or settings
 //! methods. After a reproducible build is verified, remove every controller so
 //! the proxy is blackholed.
+//!
+//! Optional `InitArgs.allowed_callers` restricts who may query status. An empty
+//! list keeps the proxy open. Persist the allowlist in stable memory so an
+//! upgrade before blackholing keeps the same callers.
 
-use candid::Principal;
+use candid::{CandidType, Deserialize, Principal};
 use ic_cdk::management_canister::{
     canister_status as mgmt_canister_status, CanisterStatusArgs, CanisterStatusResult,
 };
-use ic_cdk::update;
+use ic_cdk::{init, post_upgrade, pre_upgrade, update};
+use serde::Serialize;
+use std::cell::RefCell;
 
 const MAX_BATCH: usize = 20;
 
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct InitArgs {
+    pub allowed_callers: Vec<Principal>,
+}
+
+thread_local! {
+    static ALLOWED_CALLERS: RefCell<Vec<Principal>> = const { RefCell::new(Vec::new()) };
+}
+
+fn set_allowed_callers(callers: Vec<Principal>) {
+    ALLOWED_CALLERS.with(|slot| {
+        *slot.borrow_mut() = callers;
+    });
+}
+
+fn allowed_callers() -> Vec<Principal> {
+    ALLOWED_CALLERS.with(|slot| slot.borrow().clone())
+}
+
+fn authorize_caller() {
+    let allowed = allowed_callers();
+    if allowed.is_empty() {
+        return;
+    }
+    let caller = ic_cdk::api::msg_caller();
+    if !allowed.contains(&caller) {
+        ic_cdk::trap(format!(
+            "caller {caller} is not allowed to query canister_status"
+        ));
+    }
+}
+
+fn apply_init(args: Option<InitArgs>) {
+    let callers = args.map(|args| args.allowed_callers).unwrap_or_default();
+    set_allowed_callers(callers);
+}
+
+#[init]
+fn init(args: Option<InitArgs>) {
+    apply_init(args);
+    save_to_stable();
+}
+
+#[pre_upgrade]
+fn pre_upgrade() {
+    save_to_stable();
+}
+
+#[post_upgrade]
+fn post_upgrade(args: Option<InitArgs>) {
+    match ic_cdk::storage::stable_restore::<(Vec<Principal>,)>() {
+        Ok((callers,)) => set_allowed_callers(callers),
+        Err(_) => apply_init(args),
+    }
+}
+
+fn save_to_stable() {
+    ic_cdk::storage::stable_save((allowed_callers(),))
+        .expect("failed to persist status_proxy state");
+}
+
 #[update]
 async fn canister_status(args: CanisterStatusArgs) -> CanisterStatusResult {
+    authorize_caller();
     mgmt_canister_status(&args)
         .await
         .unwrap_or_else(|err| ic_cdk::trap(format!("canister_status failed: {err}")))
 }
 
-#[derive(candid::CandidType, candid::Deserialize)]
+#[derive(CandidType, Deserialize)]
 struct BatchStatus {
     canister_id: Principal,
     status: CanisterStatusResult,
@@ -29,6 +97,7 @@ struct BatchStatus {
 
 #[update]
 async fn canister_status_batch(canister_ids: Vec<Principal>) -> Vec<BatchStatus> {
+    authorize_caller();
     if canister_ids.len() > MAX_BATCH {
         ic_cdk::trap(format!(
             "canister_status_batch accepts at most {MAX_BATCH} canister ids"

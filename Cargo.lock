@@ -125,6 +125,7 @@ dependencies = [
  "candid",
  "candid_parser",
  "canfund",
+ "futures",
  "ic-cdk",
  "ic-cdk-timers",
  "pocket-ic",

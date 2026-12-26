@@ -15,6 +15,7 @@ repository = "https://github.com/teevm/cycles-battery"
 async-trait = "0.1"
 candid = "0.10"
 canfund = "0.8.5"
+futures = "0.3"
 ic-cdk = "0.19.0"
 ic-cdk-timers = "1.0.0"
 serde = { version = "1.0", features = ["derive"] }

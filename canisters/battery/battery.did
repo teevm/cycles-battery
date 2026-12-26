@@ -8,12 +8,18 @@ type top_up_rule = variant {
   TargetBalance : nat;
 };
 
+type cycles_cap = record {
+  max_cycles : nat;
+  window_seconds : nat64;
+};
+
 type target_config = record {
   canister_id : principal;
   poll_interval_secs : nat64;
   min_cycles : nat;
   top_up : top_up_rule;
   fetcher : balance_fetcher;
+  max_cycles_per_window : opt cycles_cap;
 };
 
 type battery_config = record {

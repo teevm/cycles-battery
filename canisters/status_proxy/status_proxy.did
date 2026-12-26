@@ -59,7 +59,11 @@ type BatchStatus = record {
   canister_id : principal;
 };
 
-service : {
+type InitArgs = record {
+  allowed_callers : vec principal;
+};
+
+service : (opt InitArgs) -> {
   canister_status : (CanisterIdRecord) -> (CanisterStatusResult);
   canister_status_batch : (vec principal) -> (vec BatchStatus);
 }

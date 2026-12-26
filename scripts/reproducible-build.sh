@@ -4,11 +4,16 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
+target_dir="${CARGO_TARGET_DIR:-target}"
+
 rustup show active-toolchain
 cargo build --locked -p status_proxy -p battery --target wasm32-unknown-unknown --release
 
-proxy="target/wasm32-unknown-unknown/release/status_proxy.wasm"
-battery="target/wasm32-unknown-unknown/release/battery.wasm"
+proxy="${target_dir}/wasm32-unknown-unknown/release/status_proxy.wasm"
+battery="${target_dir}/wasm32-unknown-unknown/release/battery.wasm"
 
-echo "status_proxy.wasm $(sha256sum "$proxy")"
-echo "battery.wasm $(sha256sum "$battery")"
+proxy_hash="$(sha256sum "$proxy")"
+battery_hash="$(sha256sum "$battery")"
+
+echo "status_proxy.wasm ${proxy_hash}"
+echo "battery.wasm ${battery_hash}"

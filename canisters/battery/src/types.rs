@@ -20,12 +20,19 @@ pub enum TopUpRule {
 }
 
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct CyclesCap {
+    pub max_cycles: Nat,
+    pub window_seconds: u64,
+}
+
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct TargetConfig {
     pub canister_id: Principal,
     pub poll_interval_secs: u64,
     pub min_cycles: Nat,
     pub top_up: TopUpRule,
     pub fetcher: BalanceFetcher,
+    pub max_cycles_per_window: Option<CyclesCap>,
 }
 
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
@@ -51,6 +58,8 @@ pub struct TargetRuntime {
     pub last_top_up_timestamp: Option<u64>,
     pub last_error: Option<String>,
     pub last_poll_timestamp: Option<u64>,
+    pub window_started_at: Option<u64>,
+    pub window_spent: Nat,
 }
 
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
@@ -151,6 +160,16 @@ pub fn validate_target(config: &TargetConfig) -> Result<(), String> {
             }
         }
     }
+    if let Some(cap) = &config.max_cycles_per_window {
+        if nat_to_u128(&cap.max_cycles)? == 0 {
+            return Err("max_cycles_per_window.max_cycles must be greater than zero".to_string());
+        }
+        if cap.window_seconds == 0 {
+            return Err(
+                "max_cycles_per_window.window_seconds must be greater than zero".to_string(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -176,6 +195,40 @@ pub fn cycles_to_fund(current: u128, min_cycles: u128, rule: &TopUpRule) -> Resu
     }
 }
 
+pub fn refresh_window(runtime: &mut TargetRuntime, cap: &CyclesCap, now: u64) {
+    let window_nanos = cap.window_seconds.saturating_mul(1_000_000_000);
+    let expired = match runtime.window_started_at {
+        None => true,
+        Some(started) => now.saturating_sub(started) >= window_nanos,
+    };
+    if expired {
+        runtime.window_started_at = Some(now);
+        runtime.window_spent = Nat::from(0u64);
+    }
+}
+
+/// Remaining cycles allowed by the cap after refreshing the window. `None` means uncapped.
+pub fn remaining_window_budget(
+    runtime: &mut TargetRuntime,
+    cap: Option<&CyclesCap>,
+    now: u64,
+) -> Result<Option<u128>, String> {
+    let Some(cap) = cap else {
+        return Ok(None);
+    };
+    refresh_window(runtime, cap, now);
+    let max_cycles = nat_to_u128(&cap.max_cycles)?;
+    let spent = nat_to_u128(&runtime.window_spent)?;
+    Ok(Some(max_cycles.saturating_sub(spent)))
+}
+
+pub fn clamp_to_budget(needed: u128, remaining: Option<u128>) -> u128 {
+    match remaining {
+        None => needed,
+        Some(budget) => needed.min(budget),
+    }
+}
+
 pub fn push_error(errors: &mut Vec<ErrorEntry>, entry: ErrorEntry) {
     errors.push(entry);
     if errors.len() > MAX_RECENT_ERRORS {
@@ -195,6 +248,7 @@ mod tests {
             min_cycles: Nat::from(100u64),
             top_up: TopUpRule::Amount(Nat::from(50u64)),
             fetcher: BalanceFetcher::DirectManagement,
+            max_cycles_per_window: None,
         }
     }
 
@@ -233,6 +287,26 @@ mod tests {
     }
 
     #[test]
+    fn window_cap_resets_and_clamps() {
+        let cap = CyclesCap {
+            max_cycles: Nat::from(100u64),
+            window_seconds: 10,
+        };
+        let mut runtime = TargetRuntime::default();
+        let remaining = remaining_window_budget(&mut runtime, Some(&cap), 1_000).unwrap();
+        assert_eq!(remaining, Some(100));
+        runtime.window_spent = Nat::from(70u64);
+        let remaining = remaining_window_budget(&mut runtime, Some(&cap), 2_000).unwrap();
+        assert_eq!(remaining, Some(30));
+        assert_eq!(clamp_to_budget(50, remaining), 30);
+
+        let remaining =
+            remaining_window_budget(&mut runtime, Some(&cap), 1_000 + 10_000_000_000).unwrap();
+        assert_eq!(remaining, Some(100));
+        assert_eq!(nat_to_u128(&runtime.window_spent).unwrap(), 0);
+    }
+
+    #[test]
     fn recent_errors_are_capped() {
         let mut errors = Vec::new();
         for i in 0..(MAX_RECENT_ERRORS + 5) {
@@ -264,6 +338,8 @@ mod tests {
                 last_top_up_timestamp: Some(8),
                 last_error: Some("boom".to_string()),
                 last_poll_timestamp: Some(7),
+                window_started_at: Some(3),
+                window_spent: Nat::from(4u64),
             },
         });
         let bytes = candid::encode_one(&state).unwrap();

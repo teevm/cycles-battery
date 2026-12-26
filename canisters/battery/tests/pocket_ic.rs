@@ -16,12 +16,19 @@ enum TopUpRule {
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
+struct CyclesCap {
+    max_cycles: Nat,
+    window_seconds: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug)]
 struct TargetConfig {
     canister_id: Principal,
     poll_interval_secs: u64,
     min_cycles: Nat,
     top_up: TopUpRule,
     fetcher: BalanceFetcher,
+    max_cycles_per_window: Option<CyclesCap>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -56,13 +63,20 @@ struct BatteryStatus {
     recent_errors: Vec<ErrorEntry>,
 }
 
+#[derive(CandidType, Deserialize, Clone, Debug)]
+struct InitArgs {
+    allowed_callers: Vec<Principal>,
+}
+
 type ApiResult = Result<(), String>;
 
 fn wasm(name: &str) -> Vec<u8> {
+    let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".to_string());
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.pop();
     path.pop();
-    path.push("target/wasm32-unknown-unknown/release");
+    path.push(target_dir);
+    path.push("wasm32-unknown-unknown/release");
     path.push(format!("{name}.wasm"));
     std::fs::read(&path).unwrap_or_else(|err| {
         panic!(
@@ -117,12 +131,23 @@ fn deploy_battery(pic: &PocketIc, cycles: u128) -> Principal {
 }
 
 fn deploy_proxy(pic: &PocketIc) -> Principal {
+    deploy_proxy_with_allowlist(pic, None)
+}
+
+fn deploy_proxy_with_allowlist(
+    pic: &PocketIc,
+    allowed_callers: Option<Vec<Principal>>,
+) -> Principal {
+    let init = match allowed_callers {
+        Some(allowed_callers) => encode_one(Some(InitArgs { allowed_callers })).unwrap(),
+        None => encode_one(Option::<InitArgs>::None).unwrap(),
+    };
     install(
         pic,
         wasm("status_proxy"),
         2_000_000_000_000,
         vec![controller()],
-        encode_one(()).unwrap(),
+        init,
     )
 }
 
@@ -197,7 +222,12 @@ fn target_config(
         min_cycles: Nat::from(min_cycles),
         top_up,
         fetcher,
+        max_cycles_per_window: None,
     }
+}
+
+fn nat_u128(value: &Nat) -> u128 {
+    value.0.to_string().parse().expect("nat fits in u128")
 }
 
 #[test]
@@ -383,18 +413,37 @@ fn low_battery_and_unreachable_target_are_safe() {
     advance_and_tick(&pic, 2);
     let snapshot = status(&pic, battery);
     assert_eq!(pic.cycle_balance(target), target_before);
+
+    let low_battery = snapshot
+        .targets
+        .iter()
+        .find(|item| item.config.canister_id == target);
+    let unreachable = snapshot
+        .targets
+        .iter()
+        .find(|item| item.config.canister_id == missing);
     assert!(
-        snapshot
-            .recent_errors
-            .iter()
-            .any(|err| err.message.contains("too low") || err.message.contains("fetch failed")),
-        "expected recorded errors, got {:?}",
+        low_battery
+            .and_then(|item| item.last_error.as_ref())
+            .is_some_and(|message| message.contains("too low")),
+        "expected low-battery error, got {:?}",
+        snapshot.recent_errors
+    );
+    assert!(
+        unreachable
+            .and_then(|item| item.last_error.as_ref())
+            .is_some_and(|message| message.contains("fetch failed")),
+        "expected fetch error, got {:?}",
         snapshot.recent_errors
     );
     assert!(snapshot
-        .targets
+        .recent_errors
         .iter()
-        .any(|item| item.last_error.is_some()));
+        .any(|err| err.canister_id == Some(target) && err.message.contains("too low")));
+    assert!(snapshot
+        .recent_errors
+        .iter()
+        .any(|err| err.canister_id == Some(missing) && err.message.contains("fetch failed")));
 }
 
 #[test]
@@ -476,4 +525,240 @@ fn pause_stops_automatic_top_up() {
     let before = pic.cycle_balance(target);
     advance_and_tick(&pic, 3);
     assert_eq!(pic.cycle_balance(target), before);
+}
+
+#[test]
+fn live_rule_change_before_deposit_skips_stale_top_up() {
+    let pic = pic();
+    let battery = deploy_battery(&pic, 50_000_000_000_000);
+    let target = deploy_target(&pic, 3_000_000_000_000, &[battery]);
+    register(
+        &pic,
+        battery,
+        target_config(
+            target,
+            10_000_000_000_000,
+            TopUpRule::Amount(Nat::from(2_000_000_000_000u64)),
+            BalanceFetcher::DirectManagement,
+        ),
+    );
+
+    pic.advance_time(Duration::from_secs(2));
+    pic.tick();
+    let updated: ApiResult = update(
+        &pic,
+        battery,
+        controller(),
+        "update_target",
+        encode_one(target_config(
+            target,
+            1,
+            TopUpRule::Amount(Nat::from(2_000_000_000_000u64)),
+            BalanceFetcher::DirectManagement,
+        ))
+        .unwrap(),
+    );
+    updated.unwrap();
+
+    let before = pic.cycle_balance(target);
+    for _ in 0..20 {
+        pic.tick();
+    }
+    let snapshot = status(&pic, battery);
+    let recorded = snapshot
+        .targets
+        .iter()
+        .find(|item| item.config.canister_id == target)
+        .expect("target remains registered");
+    if recorded.last_top_up_amount.is_none() {
+        assert_eq!(pic.cycle_balance(target), before);
+    } else {
+        // If the first round finished before the rule change, a later poll must
+        // honor the live threshold and stop topping up.
+        let after_first = pic.cycle_balance(target);
+        advance_and_tick(&pic, 2);
+        assert_eq!(pic.cycle_balance(target), after_first);
+        assert_eq!(snapshot.targets[0].config.min_cycles, Nat::from(1u64));
+    }
+}
+
+#[test]
+fn status_proxy_allowlist_accepts_and_rejects_callers() {
+    let pic = pic();
+    let allowed = controller();
+    let proxy = deploy_proxy_with_allowlist(&pic, Some(vec![allowed]));
+    let target = deploy_target(&pic, 5_000_000_000_000, &[proxy]);
+
+    #[derive(CandidType)]
+    struct Args {
+        canister_id: Principal,
+    }
+    pic.update_call(
+        proxy,
+        allowed,
+        "canister_status",
+        encode_one(Args {
+            canister_id: target,
+        })
+        .unwrap(),
+    )
+    .expect("allowlisted caller");
+
+    let rejected = pic.update_call(
+        proxy,
+        outsider(),
+        "canister_status",
+        encode_one(Args {
+            canister_id: target,
+        })
+        .unwrap(),
+    );
+    assert!(rejected.is_err(), "non-allowlisted caller must be rejected");
+
+    pic.upgrade_canister(
+        proxy,
+        wasm("status_proxy"),
+        encode_one(Option::<InitArgs>::None).unwrap(),
+        Some(controller()),
+    )
+    .expect("upgrade proxy");
+
+    pic.update_call(
+        proxy,
+        allowed,
+        "canister_status",
+        encode_one(Args {
+            canister_id: target,
+        })
+        .unwrap(),
+    )
+    .expect("allowlist survives upgrade");
+    let rejected_after = pic.update_call(
+        proxy,
+        outsider(),
+        "canister_status",
+        encode_one(Args {
+            canister_id: target,
+        })
+        .unwrap(),
+    );
+    assert!(rejected_after.is_err());
+}
+
+#[test]
+fn per_target_spending_cap_clamps_deposits() {
+    let pic = pic();
+    let battery = deploy_battery(&pic, 50_000_000_000_000);
+    let target = deploy_target(&pic, 3_000_000_000_000, &[battery]);
+    let mut config = target_config(
+        target,
+        10_000_000_000_000,
+        TopUpRule::Amount(Nat::from(2_000_000_000_000u64)),
+        BalanceFetcher::DirectManagement,
+    );
+    config.max_cycles_per_window = Some(CyclesCap {
+        max_cycles: Nat::from(500_000_000_000u64),
+        window_seconds: 3_600,
+    });
+    register(&pic, battery, config);
+
+    let before = pic.cycle_balance(target);
+    advance_and_tick(&pic, 2);
+    let after = pic.cycle_balance(target);
+    let deposited = after.saturating_sub(before);
+    assert!(
+        deposited > 0 && deposited <= 500_000_000_000 + 50_000_000,
+        "cap should clamp the deposit, deposited={deposited}"
+    );
+
+    let snapshot = status(&pic, battery);
+    let recorded = snapshot
+        .targets
+        .iter()
+        .find(|item| item.config.canister_id == target)
+        .unwrap();
+    let top_up = recorded
+        .last_top_up_amount
+        .as_ref()
+        .map(nat_u128)
+        .unwrap_or(0);
+    assert!(top_up > 0 && top_up <= 500_000_000_000);
+
+    let mid = pic.cycle_balance(target);
+    advance_and_tick(&pic, 2);
+    assert_eq!(
+        pic.cycle_balance(target),
+        mid,
+        "second top-up in the same window must be blocked by the cap"
+    );
+}
+
+#[test]
+fn last_balance_stays_at_measured_fetch_value() {
+    let pic = pic();
+    let battery = deploy_battery(&pic, 50_000_000_000_000);
+    let target = deploy_target(&pic, 3_000_000_000_000, &[battery]);
+    register(
+        &pic,
+        battery,
+        target_config(
+            target,
+            10_000_000_000_000,
+            TopUpRule::Amount(Nat::from(2_000_000_000_000u64)),
+            BalanceFetcher::DirectManagement,
+        ),
+    );
+
+    advance_and_tick(&pic, 2);
+    let snapshot = status(&pic, battery);
+    let recorded = &snapshot.targets[0];
+    let measured = recorded
+        .last_balance
+        .as_ref()
+        .map(nat_u128)
+        .expect("measured balance");
+    let topped = recorded
+        .last_top_up_amount
+        .as_ref()
+        .map(nat_u128)
+        .expect("top-up recorded separately");
+    assert!(topped > 0);
+    assert!(
+        measured < 10_000_000_000_000,
+        "last_balance should remain the freeze-adjusted fetch, not fetch+deposit; measured={measured}"
+    );
+    assert!(recorded.last_balance_timestamp.is_some());
+    assert!(recorded.last_top_up_timestamp.is_some());
+}
+
+#[test]
+fn proxy_only_controller_still_monitors_and_tops_up() {
+    let pic = pic();
+    let proxy = deploy_proxy(&pic);
+    let battery = deploy_battery(&pic, 50_000_000_000_000);
+    let target = deploy_target(&pic, 3_000_000_000_000, &[proxy]);
+    pic.set_controllers(target, Some(controller()), vec![proxy])
+        .expect("leave only status_proxy as controller");
+    assert_eq!(pic.get_controllers(target), vec![proxy]);
+    assert!(!pic.get_controllers(target).contains(&battery));
+
+    let top_up = 2_000_000_000_000u128;
+    register(
+        &pic,
+        battery,
+        target_config(
+            target,
+            10_000_000_000_000,
+            TopUpRule::Amount(Nat::from(top_up)),
+            BalanceFetcher::StatusProxy(proxy),
+        ),
+    );
+
+    let before = pic.cycle_balance(target);
+    advance_and_tick(&pic, 2);
+    let after = pic.cycle_balance(target);
+    assert!(
+        after >= before + top_up - 100_000_000,
+        "proxy-only controller should still allow monitoring and top-up, before={before} after={after}"
+    );
 }
