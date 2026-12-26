@@ -37,7 +37,7 @@ Initial production targets:
 
 Two canisters ship from this repo:
 
-- **`battery`**: registers targets, stores funding rules in stable memory, runs a timer, and deposits cycles. Controllers can register, update, remove, pause, resume, and change battery config. Anyone can call the `status` query.
+- **`battery`**: registers targets, stores funding rules in stable memory, runs a timer, and deposits cycles. Controllers can register, update, remove, pause, resume, change battery config, and query `status`. `wallet_receive` remains public so anyone can deposit cycles.
 - **`status_proxy`**: forwards `canister_status` and `canister_status_batch` to the management canister. It has no upgrade, stop, delete, settings, or funding methods. Optional init args `allowed_callers` restrict who may query status. After the module hash is verified, remove every controller.
 
 `canfund`'s `FetchCyclesBalanceFromCanisterStatus` reads the management-canister `canister_status` shape. Direct mode calls `aaaaa-aa`. Proxy mode calls a configured proxy (this repo's `status_proxy`, or an existing blackhole such as `e3mmv-5qaaa-aaaah-aadma-cai`) with the same method and argument.
@@ -223,10 +223,10 @@ icp canister call battery resume -e ic
 
 ## Battery interface
 
-Controller-only updates: `register_target`, `update_target`, `remove_target`, `pause`, `resume`, `set_config`.
+Controller-only methods: `register_target`, `update_target`, `remove_target`, `pause`, `resume`, `set_config`, and `status`.
 
-Public query: `status` returns the battery cycle balance, paused flag, config, each target's rules, last observed balance and timestamp, last top-up amount and timestamp, last error, and a bounded list of recent errors.
+Controller-only query: `status` returns the battery cycle balance, paused flag, config, each target's rules, last observed balance and timestamp, last top-up amount and timestamp, last error, and a bounded list of recent errors.
 
-`wallet_receive` accepts cycles attached to the call. Day-to-day funding is `icp canister top-up battery --amount <cycles>`.
+`wallet_receive` is the remaining public method. It accepts cycles attached to the call. Day-to-day funding is `icp canister top-up battery --amount <cycles>`.
 
 If the battery balance cannot cover a top-up while keeping `min_battery_cycles` in reserve, the round records an error and leaves the target unchanged. Unreachable targets likewise record an error and do not stop the timer. Optional `max_cycles_per_window` clamps or skips deposits so one target cannot drain a shared battery down to the reserve.

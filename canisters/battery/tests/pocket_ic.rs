@@ -180,11 +180,12 @@ fn update<T: CandidType + for<'de> Deserialize<'de>>(
 fn query<T: CandidType + for<'de> Deserialize<'de>>(
     pic: &PocketIc,
     canister: Principal,
+    sender: Principal,
     method: &str,
     args: Vec<u8>,
 ) -> T {
     let bytes = pic
-        .query_call(canister, Principal::anonymous(), method, args)
+        .query_call(canister, sender, method, args)
         .unwrap_or_else(|err| panic!("{method} query failed: {err:?}"));
     decode_one(&bytes).unwrap_or_else(|err| panic!("decode {method}: {err}"))
 }
@@ -201,7 +202,13 @@ fn register(pic: &PocketIc, battery: Principal, config: TargetConfig) {
 }
 
 fn status(pic: &PocketIc, battery: Principal) -> BatteryStatus {
-    query(pic, battery, "status", encode_one(()).unwrap())
+    query(
+        pic,
+        battery,
+        controller(),
+        "status",
+        encode_one(()).unwrap(),
+    )
 }
 
 fn advance_and_tick(pic: &PocketIc, secs: u64) {
@@ -267,6 +274,53 @@ fn controller_only_auth_on_mutations() {
     register(&pic, battery, config);
     let snapshot = status(&pic, battery);
     assert_eq!(snapshot.targets.len(), 1);
+}
+
+#[test]
+fn status_is_controller_only_and_survives_upgrade() {
+    let pic = pic();
+    let battery = deploy_battery(&pic, 20_000_000_000_000);
+    let target = deploy_target(&pic, 5_000_000_000_000, &[]);
+    let config = target_config(
+        target,
+        123,
+        TopUpRule::TargetBalance(Nat::from(999u64)),
+        BalanceFetcher::DirectManagement,
+    );
+    register(&pic, battery, config);
+
+    let snapshot = status(&pic, battery);
+    assert_eq!(snapshot.targets.len(), 1);
+    assert_eq!(snapshot.targets[0].config.canister_id, target);
+
+    for sender in [Principal::anonymous(), outsider()] {
+        let result = pic.query_call(battery, sender, "status", encode_one(()).unwrap());
+        assert!(
+            result.is_err(),
+            "status should reject non-controller {sender}"
+        );
+    }
+
+    pic.upgrade_canister(
+        battery,
+        wasm("battery"),
+        encode_one(Option::<BatteryConfig>::None).unwrap(),
+        Some(controller()),
+    )
+    .expect("upgrade");
+
+    let after = status(&pic, battery);
+    assert_eq!(after.targets.len(), 1);
+    assert_eq!(after.targets[0].config.canister_id, target);
+    assert_eq!(after.targets[0].config.min_cycles, Nat::from(123u64));
+
+    for sender in [Principal::anonymous(), outsider()] {
+        let result = pic.query_call(battery, sender, "status", encode_one(()).unwrap());
+        assert!(
+            result.is_err(),
+            "status should still reject non-controller {sender} after upgrade"
+        );
+    }
 }
 
 #[test]

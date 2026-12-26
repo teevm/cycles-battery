@@ -148,6 +148,7 @@ fn wallet_receive() {
 
 #[query]
 fn status() -> BatteryStatus {
+    trap_unless_controller();
     with_state(|state| BatteryStatus {
         cycles: Nat::from(ic_cdk::api::canister_cycle_balance()),
         paused: state.paused,
