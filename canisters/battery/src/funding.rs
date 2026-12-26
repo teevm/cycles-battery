@@ -118,6 +118,33 @@ fn is_due(last_poll_timestamp: Option<u64>, poll_interval_secs: u64, now: u64) -
     }
 }
 
+fn reserve_window_spend(canister_id: Principal, generation: u64, amount: u128) {
+    with_state_mut(|state| {
+        if let Some(target) = state.targets.iter_mut().find(|target| {
+            target.config.canister_id == canister_id && target.generation == generation
+        }) {
+            if target.config.max_cycles_per_window.is_some() {
+                target.runtime.window_spent += Nat::from(amount);
+            }
+        }
+    });
+}
+
+fn refund_window_spend(canister_id: Principal, amount: u128) {
+    with_state_mut(|state| {
+        if let Some(target) = state
+            .targets
+            .iter_mut()
+            .find(|target| target.config.canister_id == canister_id)
+        {
+            if target.config.max_cycles_per_window.is_some() {
+                let spent = nat_to_u128(&target.runtime.window_spent).unwrap_or(0);
+                target.runtime.window_spent = Nat::from(spent.saturating_sub(amount));
+            }
+        }
+    });
+}
+
 fn live_target(canister_id: Principal) -> Option<(TargetConfig, u64)> {
     with_state(|state| {
         if state.paused {
@@ -224,24 +251,30 @@ async fn monitor_one(canister_id: Principal) {
                 return;
             };
 
+            // Reserve cap budget before the deposit await so a rule edit cannot
+            // drop a completed payment from window_spent.
+            reserve_window_spend(canister_id, generation, deposit_amount);
+
             match deposit_cycles(&DepositCyclesArgs { canister_id }, deposit_amount).await {
                 Ok(()) => {
                     let funded_at = ic_cdk::api::time();
                     with_state_mut(|state| {
-                        if let Some(target) = state.targets.iter_mut().find(|target| {
-                            target.config.canister_id == canister_id
-                                && target.generation == generation
-                        }) {
+                        let Some(target) = state
+                            .targets
+                            .iter_mut()
+                            .find(|target| target.config.canister_id == canister_id)
+                        else {
+                            return;
+                        };
+                        if target.generation == generation {
                             target.runtime.last_top_up_amount = Some(Nat::from(deposit_amount));
                             target.runtime.last_top_up_timestamp = Some(funded_at);
                             target.runtime.last_error = None;
-                            if target.config.max_cycles_per_window.is_some() {
-                                target.runtime.window_spent += Nat::from(deposit_amount);
-                            }
                         }
                     });
                 }
                 Err(err) => {
+                    refund_window_spend(canister_id, deposit_amount);
                     record_error_for_generation(
                         Some(canister_id),
                         Some(generation),

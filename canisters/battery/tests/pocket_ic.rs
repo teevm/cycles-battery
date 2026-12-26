@@ -656,10 +656,12 @@ fn per_target_spending_cap_clamps_deposits() {
     let pic = pic();
     let battery = deploy_battery(&pic, 50_000_000_000_000);
     let target = deploy_target(&pic, 3_000_000_000_000, &[battery]);
+    let before = pic.cycle_balance(target);
+    let top_up = 2_000_000_000_000u128;
     let mut config = target_config(
         target,
-        threshold_above(&pic, target),
-        TopUpRule::Amount(Nat::from(2_000_000_000_000u64)),
+        before.saturating_add(top_up).saturating_add(1),
+        TopUpRule::Amount(Nat::from(top_up)),
         BalanceFetcher::DirectManagement,
     );
     config.max_cycles_per_window = Some(CyclesCap {
@@ -668,7 +670,6 @@ fn per_target_spending_cap_clamps_deposits() {
     });
     register(&pic, battery, config);
 
-    let before = pic.cycle_balance(target);
     advance_and_tick(&pic, 2);
     let after = pic.cycle_balance(target);
     let deposited = after.saturating_sub(before);
@@ -696,6 +697,58 @@ fn per_target_spending_cap_clamps_deposits() {
         pic.cycle_balance(target),
         mid,
         "second top-up in the same window must be blocked by the cap"
+    );
+    assert!(
+        pic.cycle_balance(target) < before.saturating_add(top_up).saturating_add(1),
+        "target must remain below min_cycles so the second poll tests the cap"
+    );
+
+    pic.advance_time(Duration::from_secs(3_601));
+    advance_and_tick(&pic, 2);
+    let after_window = pic.cycle_balance(target);
+    assert!(
+        after_window > mid,
+        "a poll after the spending window resets should top up again, mid={mid} after_window={after_window}"
+    );
+}
+
+#[test]
+fn update_target_preserves_window_spent() {
+    let pic = pic();
+    let battery = deploy_battery(&pic, 50_000_000_000_000);
+    let target = deploy_target(&pic, 3_000_000_000_000, &[battery]);
+    let before = pic.cycle_balance(target);
+    let top_up = 2_000_000_000_000u128;
+    let mut config = target_config(
+        target,
+        before.saturating_add(top_up).saturating_add(1),
+        TopUpRule::Amount(Nat::from(top_up)),
+        BalanceFetcher::DirectManagement,
+    );
+    config.max_cycles_per_window = Some(CyclesCap {
+        max_cycles: Nat::from(500_000_000_000u64),
+        window_seconds: 3_600,
+    });
+    register(&pic, battery, config.clone());
+
+    advance_and_tick(&pic, 2);
+    let after_first = pic.cycle_balance(target);
+    assert!(after_first > before);
+
+    let updated: ApiResult = update(
+        &pic,
+        battery,
+        controller(),
+        "update_target",
+        encode_one(config).unwrap(),
+    );
+    updated.expect("update_target");
+
+    advance_and_tick(&pic, 2);
+    assert_eq!(
+        pic.cycle_balance(target),
+        after_first,
+        "update_target must keep window_spent so the cap still blocks another top-up"
     );
 }
 
