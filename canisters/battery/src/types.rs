@@ -67,6 +67,7 @@ pub struct StoredTarget {
     pub config: TargetConfig,
     pub runtime: TargetRuntime,
     pub generation: u64,
+    pub registration_id: u64,
 }
 
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
@@ -83,6 +84,7 @@ pub struct PersistedState {
     pub config: BatteryConfig,
     pub targets: Vec<StoredTarget>,
     pub recent_errors: Vec<ErrorEntry>,
+    pub next_registration_id: u64,
 }
 
 impl Default for PersistedState {
@@ -93,6 +95,7 @@ impl Default for PersistedState {
             config: BatteryConfig::default(),
             targets: Vec::new(),
             recent_errors: Vec::new(),
+            next_registration_id: 1,
         }
     }
 }
@@ -343,7 +346,9 @@ mod tests {
                 window_spent: Nat::from(4u64),
             },
             generation: 1,
+            registration_id: 1,
         });
+        state.next_registration_id = 2;
         let bytes = candid::encode_one(&state).unwrap();
         let decoded: PersistedState = candid::decode_one(&bytes).unwrap();
         assert_eq!(decoded, state);

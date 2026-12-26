@@ -6,7 +6,8 @@ mod types;
 use crate::auth::trap_unless_controller;
 use crate::funding::restart_timer;
 use crate::state::{
-    replace_state, restore_from_stable, save_to_stable, with_state, with_state_mut,
+    allocate_registration_id, replace_state, restore_from_stable, save_to_stable, with_state,
+    with_state_mut,
 };
 use crate::types::{
     validate_battery_config, validate_target, ApiResult, BatteryConfig, BatteryStatus,
@@ -55,10 +56,12 @@ fn register_target(config: TargetConfig) -> ApiResult {
                 config.canister_id
             ));
         }
+        let registration_id = allocate_registration_id(state);
         state.targets.push(StoredTarget {
             config,
             runtime: TargetRuntime::default(),
             generation: 1,
+            registration_id,
         });
         Ok(())
     })?;

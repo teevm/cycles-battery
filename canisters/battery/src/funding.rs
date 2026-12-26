@@ -24,6 +24,7 @@ fn fetcher_for(config: &TargetConfig) -> Arc<dyn FetchCyclesBalance> {
 fn record_error_for_generation(
     canister_id: Option<Principal>,
     generation: Option<u64>,
+    registration_id: Option<u64>,
     message: String,
 ) {
     let timestamp = ic_cdk::api::time();
@@ -32,6 +33,7 @@ fn record_error_for_generation(
             if let Some(target) = state.targets.iter_mut().find(|target| {
                 target.config.canister_id == id
                     && generation.is_none_or(|expected| target.generation == expected)
+                    && registration_id.is_none_or(|expected| target.registration_id == expected)
             }) {
                 target.runtime.last_error = Some(message.clone());
             }
@@ -118,34 +120,46 @@ fn is_due(last_poll_timestamp: Option<u64>, poll_interval_secs: u64, now: u64) -
     }
 }
 
-fn reserve_window_spend(canister_id: Principal, generation: u64, amount: u128) {
+fn reserve_window_spend(
+    canister_id: Principal,
+    generation: u64,
+    registration_id: u64,
+    amount: u128,
+) -> Option<(u64, u128)> {
+    with_state_mut(|state| {
+        let target = state.targets.iter_mut().find(|target| {
+            target.config.canister_id == canister_id
+                && target.generation == generation
+                && target.registration_id == registration_id
+        })?;
+        target.config.max_cycles_per_window.as_ref()?;
+        let window_start_ns = target.runtime.window_started_at?;
+        target.runtime.window_spent += Nat::from(amount);
+        Some((window_start_ns, amount))
+    })
+}
+
+fn refund_window_spend(
+    canister_id: Principal,
+    registration_id: u64,
+    reserved_spend: Option<(u64, u128)>,
+) {
+    let Some((window_start_ns, reserved_amount)) = reserved_spend else {
+        return;
+    };
     with_state_mut(|state| {
         if let Some(target) = state.targets.iter_mut().find(|target| {
-            target.config.canister_id == canister_id && target.generation == generation
+            target.config.canister_id == canister_id && target.registration_id == registration_id
         }) {
-            if target.config.max_cycles_per_window.is_some() {
-                target.runtime.window_spent += Nat::from(amount);
-            }
-        }
-    });
-}
-
-fn refund_window_spend(canister_id: Principal, amount: u128) {
-    with_state_mut(|state| {
-        if let Some(target) = state
-            .targets
-            .iter_mut()
-            .find(|target| target.config.canister_id == canister_id)
-        {
-            if target.config.max_cycles_per_window.is_some() {
+            if target.runtime.window_started_at == Some(window_start_ns) {
                 let spent = nat_to_u128(&target.runtime.window_spent).unwrap_or(0);
-                target.runtime.window_spent = Nat::from(spent.saturating_sub(amount));
+                target.runtime.window_spent = Nat::from(spent.saturating_sub(reserved_amount));
             }
         }
     });
 }
 
-fn live_target(canister_id: Principal) -> Option<(TargetConfig, u64)> {
+fn live_target(canister_id: Principal) -> Option<(TargetConfig, u64, u64)> {
     with_state(|state| {
         if state.paused {
             return None;
@@ -154,17 +168,24 @@ fn live_target(canister_id: Principal) -> Option<(TargetConfig, u64)> {
             .targets
             .iter()
             .find(|target| target.config.canister_id == canister_id)
-            .map(|target| (target.config.clone(), target.generation))
+            .map(|target| {
+                (
+                    target.config.clone(),
+                    target.generation,
+                    target.registration_id,
+                )
+            })
     })
 }
 
 fn planned_deposit(
     canister_id: Principal,
     generation: u64,
+    registration_id: u64,
     balance: u128,
     now: u64,
 ) -> Option<u128> {
-    let config = live_target_if_current(canister_id, generation)?;
+    let config = live_target_if_current(canister_id, generation, registration_id)?;
     let min_cycles = nat_to_u128(&config.min_cycles).ok()?;
     let needed = cycles_to_fund(balance, min_cycles, &config.top_up).ok()?;
     if needed == 0 {
@@ -173,7 +194,9 @@ fn planned_deposit(
 
     let remaining = with_state_mut(|state| {
         let target = state.targets.iter_mut().find(|target| {
-            target.config.canister_id == canister_id && target.generation == generation
+            target.config.canister_id == canister_id
+                && target.generation == generation
+                && target.registration_id == registration_id
         })?;
         remaining_window_budget(
             &mut target.runtime,
@@ -187,6 +210,7 @@ fn planned_deposit(
         record_error_for_generation(
             Some(canister_id),
             Some(generation),
+            Some(registration_id),
             format!("per-target spending cap exhausted for {canister_id}; needed {needed} cycles"),
         );
         return None;
@@ -198,6 +222,7 @@ fn planned_deposit(
         record_error_for_generation(
             Some(canister_id),
             Some(generation),
+            Some(registration_id),
             format!(
                 "battery cycles too low to deposit {deposit_amount} while keeping reserve {reserve} (balance {battery_balance})"
             ),
@@ -208,9 +233,13 @@ fn planned_deposit(
     Some(deposit_amount)
 }
 
-fn live_target_if_current(canister_id: Principal, generation: u64) -> Option<TargetConfig> {
-    live_target(canister_id).and_then(|(config, current)| {
-        if current == generation {
+fn live_target_if_current(
+    canister_id: Principal,
+    generation: u64,
+    registration_id: u64,
+) -> Option<TargetConfig> {
+    live_target(canister_id).and_then(|(config, current, current_registration)| {
+        if current == generation && current_registration == registration_id {
             Some(config)
         } else {
             None
@@ -219,7 +248,7 @@ fn live_target_if_current(canister_id: Principal, generation: u64) -> Option<Tar
 }
 
 async fn monitor_one(canister_id: Principal) {
-    let Some((start_config, generation)) = live_target(canister_id) else {
+    let Some((start_config, generation, registration_id)) = live_target(canister_id) else {
         return;
     };
     let fetcher = fetcher_for(&start_config);
@@ -228,14 +257,16 @@ async fn monitor_one(canister_id: Principal) {
         Ok(balance) => {
             // Ignore replies from a replaced registration or rule. A pause, removal,
             // or update that landed during the fetch must not spend or record cycles.
-            if live_target_if_current(canister_id, generation).is_none() {
+            if live_target_if_current(canister_id, generation, registration_id).is_none() {
                 return;
             }
 
             let observed_at = ic_cdk::api::time();
             with_state_mut(|state| {
                 if let Some(target) = state.targets.iter_mut().find(|target| {
-                    target.config.canister_id == canister_id && target.generation == generation
+                    target.config.canister_id == canister_id
+                        && target.generation == generation
+                        && target.registration_id == registration_id
                 }) {
                     target.runtime.last_balance = Some(Nat::from(balance));
                     target.runtime.last_balance_timestamp = Some(observed_at);
@@ -245,25 +276,29 @@ async fn monitor_one(canister_id: Principal) {
             });
 
             // Final live check with no await before deposit_cycles.
-            let Some(deposit_amount) =
-                planned_deposit(canister_id, generation, balance, ic_cdk::api::time())
-            else {
+            let Some(deposit_amount) = planned_deposit(
+                canister_id,
+                generation,
+                registration_id,
+                balance,
+                ic_cdk::api::time(),
+            ) else {
                 return;
             };
 
             // Reserve cap budget before the deposit await so a rule edit cannot
             // drop a completed payment from window_spent.
-            reserve_window_spend(canister_id, generation, deposit_amount);
+            let reserved_spend =
+                reserve_window_spend(canister_id, generation, registration_id, deposit_amount);
 
             match deposit_cycles(&DepositCyclesArgs { canister_id }, deposit_amount).await {
                 Ok(()) => {
                     let funded_at = ic_cdk::api::time();
                     with_state_mut(|state| {
-                        let Some(target) = state
-                            .targets
-                            .iter_mut()
-                            .find(|target| target.config.canister_id == canister_id)
-                        else {
+                        let Some(target) = state.targets.iter_mut().find(|target| {
+                            target.config.canister_id == canister_id
+                                && target.registration_id == registration_id
+                        }) else {
                             return;
                         };
                         if target.generation == generation {
@@ -274,10 +309,11 @@ async fn monitor_one(canister_id: Principal) {
                     });
                 }
                 Err(err) => {
-                    refund_window_spend(canister_id, deposit_amount);
+                    refund_window_spend(canister_id, registration_id, reserved_spend);
                     record_error_for_generation(
                         Some(canister_id),
                         Some(generation),
+                        Some(registration_id),
                         format!("deposit_cycles failed: {err}"),
                     );
                 }
@@ -287,15 +323,18 @@ async fn monitor_one(canister_id: Principal) {
             let failed_at = ic_cdk::api::time();
             with_state_mut(|state| {
                 if let Some(target) = state.targets.iter_mut().find(|target| {
-                    target.config.canister_id == canister_id && target.generation == generation
+                    target.config.canister_id == canister_id
+                        && target.generation == generation
+                        && target.registration_id == registration_id
                 }) {
                     target.runtime.last_poll_timestamp = Some(failed_at);
                 }
             });
-            if live_target_if_current(canister_id, generation).is_some() {
+            if live_target_if_current(canister_id, generation, registration_id).is_some() {
                 record_error_for_generation(
                     Some(canister_id),
                     Some(generation),
+                    Some(registration_id),
                     format!("balance fetch failed: {err:?}"),
                 );
             }
@@ -325,4 +364,77 @@ pub fn restart_timer() {
     ic_cdk_timers::set_timer(Duration::from_secs(0), async {
         monitor_due_targets().await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{replace_state, with_state, with_state_mut};
+    use crate::types::{CyclesCap, PersistedState, StoredTarget, TargetRuntime, TopUpRule};
+
+    fn canister() -> Principal {
+        Principal::from_slice(&[1, 2, 3, 4])
+    }
+
+    fn install_target(capped: bool, window_start_ns: u64, window_spent: u128) {
+        let mut config = TargetConfig {
+            canister_id: canister(),
+            poll_interval_secs: 60,
+            min_cycles: Nat::from(100u64),
+            top_up: TopUpRule::Amount(Nat::from(50u64)),
+            fetcher: BalanceFetcher::DirectManagement,
+            max_cycles_per_window: None,
+        };
+        if capped {
+            config.max_cycles_per_window = Some(CyclesCap {
+                max_cycles: Nat::from(1_000u64),
+                window_seconds: 60,
+            });
+        }
+        let mut state = PersistedState::default();
+        state.targets.push(StoredTarget {
+            config,
+            runtime: TargetRuntime {
+                window_started_at: Some(window_start_ns),
+                window_spent: Nat::from(window_spent),
+                ..TargetRuntime::default()
+            },
+            generation: 1,
+            registration_id: 7,
+        });
+        replace_state(state);
+    }
+
+    fn current_window_spent() -> u128 {
+        with_state(|state| nat_to_u128(&state.targets[0].runtime.window_spent).unwrap())
+    }
+
+    #[test]
+    fn failed_payment_refund_follows_reserved_spend_across_cap_toggles() {
+        // Cap disabled during send, then re-enabled before failure: no reservation, no refund.
+        install_target(false, 10, 0);
+        let reserved_spend = reserve_window_spend(canister(), 1, 7, 50);
+        assert_eq!(reserved_spend, None);
+        assert_eq!(current_window_spent(), 0);
+        with_state_mut(|state| {
+            state.targets[0].config.max_cycles_per_window = Some(CyclesCap {
+                max_cycles: Nat::from(1_000u64),
+                window_seconds: 60,
+            });
+            state.targets[0].runtime.window_spent = Nat::from(25u64);
+        });
+        refund_window_spend(canister(), 7, reserved_spend);
+        assert_eq!(current_window_spent(), 25);
+
+        // Cap enabled during send, then disabled before failure: refund the original reservation.
+        install_target(true, 10, 0);
+        let reserved_spend = reserve_window_spend(canister(), 1, 7, 50);
+        assert_eq!(reserved_spend, Some((10, 50)));
+        assert_eq!(current_window_spent(), 50);
+        with_state_mut(|state| {
+            state.targets[0].config.max_cycles_per_window = None;
+        });
+        refund_window_spend(canister(), 7, reserved_spend);
+        assert_eq!(current_window_spent(), 0);
+    }
 }

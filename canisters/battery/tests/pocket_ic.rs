@@ -684,12 +684,12 @@ fn per_target_spending_cap_clamps_deposits() {
         .iter()
         .find(|item| item.config.canister_id == target)
         .unwrap();
-    let top_up = recorded
+    let funded = recorded
         .last_top_up_amount
         .as_ref()
         .map(nat_u128)
         .unwrap_or(0);
-    assert!(top_up > 0 && top_up <= 500_000_000_000);
+    assert!(funded > 0 && funded <= 500_000_000_000);
 
     let mid = pic.cycle_balance(target);
     advance_and_tick(&pic, 2);
@@ -698,8 +698,9 @@ fn per_target_spending_cap_clamps_deposits() {
         mid,
         "second top-up in the same window must be blocked by the cap"
     );
+    let min_cycles = before.saturating_add(top_up).saturating_add(1);
     assert!(
-        pic.cycle_balance(target) < before.saturating_add(top_up).saturating_add(1),
+        pic.cycle_balance(target) < min_cycles,
         "target must remain below min_cycles so the second poll tests the cap"
     );
 
