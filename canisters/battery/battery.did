@@ -1,0 +1,64 @@
+type balance_fetcher = variant {
+  DirectManagement;
+  StatusProxy : principal;
+};
+
+type top_up_rule = variant {
+  Amount : nat;
+  TargetBalance : nat;
+};
+
+type cycles_cap = record {
+  max_cycles : nat;
+  window_seconds : nat64;
+};
+
+type target_config = record {
+  canister_id : principal;
+  poll_interval_secs : nat64;
+  min_cycles : nat;
+  top_up : top_up_rule;
+  fetcher : balance_fetcher;
+  max_cycles_per_window : opt cycles_cap;
+};
+
+type battery_config = record {
+  min_battery_cycles : nat;
+  tick_interval_secs : nat64;
+};
+
+type target_status = record {
+  config : target_config;
+  last_balance : opt nat;
+  last_balance_timestamp : opt nat64;
+  last_top_up_amount : opt nat;
+  last_top_up_timestamp : opt nat64;
+  last_error : opt text;
+};
+
+type error_entry = record {
+  timestamp : nat64;
+  canister_id : opt principal;
+  message : text;
+};
+
+type battery_status = record {
+  cycles : nat;
+  paused : bool;
+  config : battery_config;
+  targets : vec target_status;
+  recent_errors : vec error_entry;
+};
+
+type api_result = variant { Ok; Err : text };
+
+service : (opt battery_config) -> {
+  pause : () -> (api_result);
+  register_target : (target_config) -> (api_result);
+  remove_target : (principal) -> (api_result);
+  resume : () -> (api_result);
+  set_config : (battery_config) -> (api_result);
+  status : () -> (battery_status) query;
+  update_target : (target_config) -> (api_result);
+  wallet_receive : () -> ();
+}

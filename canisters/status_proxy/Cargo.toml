@@ -1,0 +1,19 @@
+[package]
+name = "status_proxy"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only canister_status proxy intended to be blackholed"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+path = "src/lib.rs"
+
+[dependencies]
+candid = { workspace = true }
+ic-cdk = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+candid_parser = "0.2"
