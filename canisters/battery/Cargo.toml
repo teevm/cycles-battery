@@ -1,0 +1,25 @@
+[package]
+name = "battery"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-hosted canfund cycles battery canister"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+candid = { workspace = true }
+canfund = { workspace = true }
+ic-cdk = { workspace = true }
+ic-cdk-timers = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+candid = { workspace = true }
+candid_parser = "0.2"
+pocket-ic = "10.0.0"
+serde = { workspace = true }

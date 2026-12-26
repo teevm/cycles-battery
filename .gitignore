@@ -1,0 +1,4 @@
+/target/
+/.icp/cache/
+**/*.wasm
+.DS_Store

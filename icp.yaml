@@ -1,0 +1,15 @@
+canisters:
+  - name: status_proxy
+    build:
+      steps:
+        - type: script
+          commands:
+            - cargo build -p status_proxy --target wasm32-unknown-unknown --release --locked
+            - cp "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/status_proxy.wasm" "$ICP_WASM_OUTPUT_PATH"
+  - name: battery
+    build:
+      steps:
+        - type: script
+          commands:
+            - cargo build -p battery --target wasm32-unknown-unknown --release --locked
+            - cp "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/battery.wasm" "$ICP_WASM_OUTPUT_PATH"
