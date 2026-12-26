@@ -58,6 +58,7 @@ fn register_target(config: TargetConfig) -> ApiResult {
         state.targets.push(StoredTarget {
             config,
             runtime: TargetRuntime::default(),
+            generation: 1,
         });
         Ok(())
     })?;
@@ -78,6 +79,7 @@ fn update_target(config: TargetConfig) -> ApiResult {
             return Err(format!("canister {} is not registered", config.canister_id));
         };
         target.config = config;
+        target.generation = target.generation.saturating_add(1);
         Ok(())
     })?;
     save_to_stable();

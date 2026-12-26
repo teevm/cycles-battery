@@ -66,6 +66,7 @@ pub struct TargetRuntime {
 pub struct StoredTarget {
     pub config: TargetConfig,
     pub runtime: TargetRuntime,
+    pub generation: u64,
 }
 
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
@@ -341,6 +342,7 @@ mod tests {
                 window_started_at: Some(3),
                 window_spent: Nat::from(4u64),
             },
+            generation: 1,
         });
         let bytes = candid::encode_one(&state).unwrap();
         let decoded: PersistedState = candid::decode_one(&bytes).unwrap();

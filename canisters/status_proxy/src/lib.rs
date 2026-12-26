@@ -72,7 +72,12 @@ fn pre_upgrade() {
 fn post_upgrade(args: Option<InitArgs>) {
     match ic_cdk::storage::stable_restore::<(Vec<Principal>,)>() {
         Ok((callers,)) => set_allowed_callers(callers),
-        Err(_) => apply_init(args),
+        Err(err) => match args {
+            Some(args) => apply_init(Some(args)),
+            None => ic_cdk::trap(format!(
+                "status_proxy upgrade failed to restore allowed_callers and no upgrade args were supplied: {err}"
+            )),
+        },
     }
 }
 

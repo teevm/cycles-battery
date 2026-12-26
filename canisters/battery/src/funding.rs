@@ -21,15 +21,18 @@ fn fetcher_for(config: &TargetConfig) -> Arc<dyn FetchCyclesBalance> {
     }
 }
 
-fn record_error(canister_id: Option<Principal>, message: String) {
+fn record_error_for_generation(
+    canister_id: Option<Principal>,
+    generation: Option<u64>,
+    message: String,
+) {
     let timestamp = ic_cdk::api::time();
     with_state_mut(|state| {
         if let Some(id) = canister_id {
-            if let Some(target) = state
-                .targets
-                .iter_mut()
-                .find(|target| target.config.canister_id == id)
-            {
+            if let Some(target) = state.targets.iter_mut().find(|target| {
+                target.config.canister_id == id
+                    && generation.is_none_or(|expected| target.generation == expected)
+            }) {
                 target.runtime.last_error = Some(message.clone());
             }
         }
@@ -115,7 +118,7 @@ fn is_due(last_poll_timestamp: Option<u64>, poll_interval_secs: u64, now: u64) -
     }
 }
 
-fn live_target_config(canister_id: Principal) -> Option<TargetConfig> {
+fn live_target(canister_id: Principal) -> Option<(TargetConfig, u64)> {
     with_state(|state| {
         if state.paused {
             return None;
@@ -124,25 +127,89 @@ fn live_target_config(canister_id: Principal) -> Option<TargetConfig> {
             .targets
             .iter()
             .find(|target| target.config.canister_id == canister_id)
-            .map(|target| target.config.clone())
+            .map(|target| (target.config.clone(), target.generation))
+    })
+}
+
+fn planned_deposit(
+    canister_id: Principal,
+    generation: u64,
+    balance: u128,
+    now: u64,
+) -> Option<u128> {
+    let config = live_target_if_current(canister_id, generation)?;
+    let min_cycles = nat_to_u128(&config.min_cycles).ok()?;
+    let needed = cycles_to_fund(balance, min_cycles, &config.top_up).ok()?;
+    if needed == 0 {
+        return None;
+    }
+
+    let remaining = with_state_mut(|state| {
+        let target = state.targets.iter_mut().find(|target| {
+            target.config.canister_id == canister_id && target.generation == generation
+        })?;
+        remaining_window_budget(
+            &mut target.runtime,
+            target.config.max_cycles_per_window.as_ref(),
+            now,
+        )
+        .ok()
+    })?;
+    let deposit_amount = clamp_to_budget(needed, remaining);
+    if deposit_amount == 0 {
+        record_error_for_generation(
+            Some(canister_id),
+            Some(generation),
+            format!("per-target spending cap exhausted for {canister_id}; needed {needed} cycles"),
+        );
+        return None;
+    }
+
+    let battery_balance = ic_cdk::api::canister_cycle_balance();
+    let reserve = with_state(|state| nat_to_u128(&state.config.min_battery_cycles).unwrap_or(0));
+    if battery_balance < deposit_amount.saturating_add(reserve) {
+        record_error_for_generation(
+            Some(canister_id),
+            Some(generation),
+            format!(
+                "battery cycles too low to deposit {deposit_amount} while keeping reserve {reserve} (balance {battery_balance})"
+            ),
+        );
+        return None;
+    }
+
+    Some(deposit_amount)
+}
+
+fn live_target_if_current(canister_id: Principal, generation: u64) -> Option<TargetConfig> {
+    live_target(canister_id).and_then(|(config, current)| {
+        if current == generation {
+            Some(config)
+        } else {
+            None
+        }
     })
 }
 
 async fn monitor_one(canister_id: Principal) {
-    let Some(start_config) = live_target_config(canister_id) else {
+    let Some((start_config, generation)) = live_target(canister_id) else {
         return;
     };
     let fetcher = fetcher_for(&start_config);
 
     match fetcher.fetch_cycles_balance(canister_id).await {
         Ok(balance) => {
+            // Ignore replies from a replaced registration or rule. A pause, removal,
+            // or update that landed during the fetch must not spend or record cycles.
+            if live_target_if_current(canister_id, generation).is_none() {
+                return;
+            }
+
             let observed_at = ic_cdk::api::time();
             with_state_mut(|state| {
-                if let Some(target) = state
-                    .targets
-                    .iter_mut()
-                    .find(|target| target.config.canister_id == canister_id)
-                {
+                if let Some(target) = state.targets.iter_mut().find(|target| {
+                    target.config.canister_id == canister_id && target.generation == generation
+                }) {
                     target.runtime.last_balance = Some(Nat::from(balance));
                     target.runtime.last_balance_timestamp = Some(observed_at);
                     target.runtime.last_poll_timestamp = Some(observed_at);
@@ -150,128 +217,21 @@ async fn monitor_one(canister_id: Principal) {
                 }
             });
 
-            let Some(config) = live_target_config(canister_id) else {
+            // Final live check with no await before deposit_cycles.
+            let Some(deposit_amount) =
+                planned_deposit(canister_id, generation, balance, ic_cdk::api::time())
+            else {
                 return;
             };
-
-            let min_cycles = match nat_to_u128(&config.min_cycles) {
-                Ok(value) => value,
-                Err(message) => {
-                    record_error(Some(canister_id), message);
-                    return;
-                }
-            };
-            let needed = match cycles_to_fund(balance, min_cycles, &config.top_up) {
-                Ok(value) => value,
-                Err(message) => {
-                    record_error(Some(canister_id), message);
-                    return;
-                }
-            };
-            if needed == 0 {
-                return;
-            }
-
-            let remaining = match with_state_mut(|state| {
-                let Some(target) = state
-                    .targets
-                    .iter_mut()
-                    .find(|target| target.config.canister_id == canister_id)
-                else {
-                    return Ok(Some(0));
-                };
-                remaining_window_budget(
-                    &mut target.runtime,
-                    target.config.max_cycles_per_window.as_ref(),
-                    observed_at,
-                )
-            }) {
-                Ok(value) => value,
-                Err(message) => {
-                    record_error(Some(canister_id), message);
-                    return;
-                }
-            };
-            let deposit_amount = clamp_to_budget(needed, remaining);
-            if deposit_amount == 0 {
-                record_error(
-                    Some(canister_id),
-                    format!(
-                        "per-target spending cap exhausted for {canister_id}; needed {needed} cycles"
-                    ),
-                );
-                return;
-            }
-
-            let battery_balance = ic_cdk::api::canister_cycle_balance();
-            let reserve =
-                with_state(|state| nat_to_u128(&state.config.min_battery_cycles).unwrap_or(0));
-            if battery_balance < deposit_amount.saturating_add(reserve) {
-                record_error(
-                    Some(canister_id),
-                    format!(
-                        "battery cycles too low to deposit {deposit_amount} while keeping reserve {reserve} (balance {battery_balance})"
-                    ),
-                );
-                return;
-            }
-
-            // Re-read live state immediately before depositing so a pause, removal,
-            // or rule change that landed during the fetch cannot spend stale cycles.
-            let Some(config) = live_target_config(canister_id) else {
-                return;
-            };
-            let min_cycles = match nat_to_u128(&config.min_cycles) {
-                Ok(value) => value,
-                Err(message) => {
-                    record_error(Some(canister_id), message);
-                    return;
-                }
-            };
-            let needed = match cycles_to_fund(balance, min_cycles, &config.top_up) {
-                Ok(value) => value,
-                Err(message) => {
-                    record_error(Some(canister_id), message);
-                    return;
-                }
-            };
-            if needed == 0 {
-                return;
-            }
-            let remaining = match with_state_mut(|state| {
-                let Some(target) = state
-                    .targets
-                    .iter_mut()
-                    .find(|target| target.config.canister_id == canister_id)
-                else {
-                    return Ok(Some(0));
-                };
-                remaining_window_budget(
-                    &mut target.runtime,
-                    target.config.max_cycles_per_window.as_ref(),
-                    ic_cdk::api::time(),
-                )
-            }) {
-                Ok(value) => value,
-                Err(message) => {
-                    record_error(Some(canister_id), message);
-                    return;
-                }
-            };
-            let deposit_amount = clamp_to_budget(needed, remaining);
-            if deposit_amount == 0 {
-                return;
-            }
 
             match deposit_cycles(&DepositCyclesArgs { canister_id }, deposit_amount).await {
                 Ok(()) => {
                     let funded_at = ic_cdk::api::time();
                     with_state_mut(|state| {
-                        if let Some(target) = state
-                            .targets
-                            .iter_mut()
-                            .find(|target| target.config.canister_id == canister_id)
-                        {
+                        if let Some(target) = state.targets.iter_mut().find(|target| {
+                            target.config.canister_id == canister_id
+                                && target.generation == generation
+                        }) {
                             target.runtime.last_top_up_amount = Some(Nat::from(deposit_amount));
                             target.runtime.last_top_up_timestamp = Some(funded_at);
                             target.runtime.last_error = None;
@@ -282,22 +242,30 @@ async fn monitor_one(canister_id: Principal) {
                     });
                 }
                 Err(err) => {
-                    record_error(Some(canister_id), format!("deposit_cycles failed: {err}"));
+                    record_error_for_generation(
+                        Some(canister_id),
+                        Some(generation),
+                        format!("deposit_cycles failed: {err}"),
+                    );
                 }
             }
         }
         Err(err) => {
             let failed_at = ic_cdk::api::time();
             with_state_mut(|state| {
-                if let Some(target) = state
-                    .targets
-                    .iter_mut()
-                    .find(|target| target.config.canister_id == canister_id)
-                {
+                if let Some(target) = state.targets.iter_mut().find(|target| {
+                    target.config.canister_id == canister_id && target.generation == generation
+                }) {
                     target.runtime.last_poll_timestamp = Some(failed_at);
                 }
             });
-            record_error(Some(canister_id), format!("balance fetch failed: {err:?}"));
+            if live_target_if_current(canister_id, generation).is_some() {
+                record_error_for_generation(
+                    Some(canister_id),
+                    Some(generation),
+                    format!("balance fetch failed: {err:?}"),
+                );
+            }
         }
     }
 }

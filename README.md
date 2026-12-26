@@ -58,7 +58,7 @@ The management canister returns cycle balances only when the **caller** is allow
 
 If the battery is a controller, a compromised or buggy battery upgrade could also stop, reinstall, or change settings on that target. Prefer this mode only while the battery remains a tightly controlled canister and the target is still upgradeable by the same operators.
 
-If a target is blackholed with **zero controllers**, default `status_visibility = controllers` makes the balance unreadable. Before removing the last controller, set `status_visibility` to `public` or add the battery (or the status proxy) as a status viewer.
+If a target is blackholed with **zero controllers**, default `status_visibility = controllers` makes the balance unreadable to `DirectManagement`. Before removing the last controller, set `status_visibility` to `public` or add the battery as a status viewer. After that grant, `DirectManagement` can still read the target and top it up.
 
 ### Status proxy mode (`fetcher = StatusProxy`)
 
@@ -73,7 +73,10 @@ Trust:
 
 A blackholed proxy that is also a controller of a target can still read status, but it cannot upgrade, stop, or delete the target: the proxy exports no such methods, and with zero controllers nobody can add them.
 
-If the **target** is later blackholed with zero controllers, the proxy loses controller access. Set the target's `status_visibility` to `public` (or list the proxy as a status viewer) **before** removing the last controller. Monitoring then continues through the same proxy.
+Two target-immutability cases are distinct:
+
+- All human controllers are removed and the blackholed `status_proxy` remains a controller of the target. The proxy can still call `aaaaa-aa.canister_status` because it is a controller. `StatusProxy` monitoring and top-ups continue. The same holds if the target's only controller is the IC blackhole `e3mmv-5qaaa-aaaah-aadma-cai` and the battery queries that blackhole.
+- The target itself has **zero controllers**. The proxy is no longer a controller, so `StatusProxy` and `DirectManagement` can read the balance only if `status_visibility` was set to `public`, or the reader was added as a status viewer, **before** the last controller was removed.
 
 If `allowed_callers` is empty, anyone who can call the proxy can read the proxied canister's status, including cycle balance, memory, and environment-variable values, and those calls burn proxy cycles. Before blackholing, pass `allowed_callers = [battery_canister_id]` so only the battery can query status. An empty allowlist remains open for local testing.
 
@@ -91,7 +94,7 @@ Record the printed `status_proxy.wasm` SHA-256. After deploy:
 icp canister status status_proxy -e ic
 ```
 
-Confirm the module hash equals the SHA-256 of the locally built wasm (the IC stores the hash of the installed module bytes). Deploy `battery` first, then install `status_proxy` with `allowed_callers = [battery_id]`. Fund the proxy, and if the battery should keep topping the proxy up after blackholing, set the proxy `status_visibility` to `public` first. Then blackhole the proxy:
+Confirm the module hash equals the SHA-256 of the locally built wasm (the IC stores the hash of the installed module bytes). Deploy `battery` first, then install `status_proxy` with `allowed_callers = [battery_id]`. Fund the proxy with a long runway before blackholing. Then blackhole the proxy:
 
 ```bash
 icp canister settings update status_proxy -e ic --remove-all-controllers
@@ -191,16 +194,19 @@ icp canister call battery register_target '(
   }
 )' -e ic
 
-# Keep the proxy itself funded. DirectManagement works because the battery
-# controller can read the proxy status; after the proxy is blackholed, give it
-# public status visibility or register it through another readable path.
+# status_proxy funding:
+# DirectManagement calls aaaaa-aa.canister_status as the battery canister.
+# After status_proxy is blackholed with zero controllers, DirectManagement
+# cannot read the proxy's status. Keep a long cycle runway on the proxy, or
+# leave a read-only status controller, or register the proxy with StatusProxy
+# pointing at itself so the proxy reads its own status.
 icp canister call battery register_target '(
   record {
     canister_id = principal "<status_proxy_id>";
     poll_interval_secs = 3600 : nat64;
     min_cycles = 200_000_000_000 : nat;
     top_up = variant { TargetBalance = 1_000_000_000_000 : nat };
-    fetcher = variant { DirectManagement };
+    fetcher = variant { StatusProxy = principal "<status_proxy_id>" };
     max_cycles_per_window = null;
   }
 )' -e ic

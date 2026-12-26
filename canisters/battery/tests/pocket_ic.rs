@@ -1,4 +1,5 @@
 use candid::{decode_one, encode_args, encode_one, CandidType, Deserialize, Nat, Principal};
+use pocket_ic::common::rest::RawEffectivePrincipal;
 use pocket_ic::{PocketIc, PocketIcBuilder};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -230,6 +231,10 @@ fn nat_u128(value: &Nat) -> u128 {
     value.0.to_string().parse().expect("nat fits in u128")
 }
 
+fn threshold_above(pic: &PocketIc, canister: Principal) -> u128 {
+    pic.cycle_balance(canister).saturating_add(1)
+}
+
 #[test]
 fn controller_only_auth_on_mutations() {
     let pic = pic();
@@ -269,8 +274,8 @@ fn status_proxy_tops_up_without_battery_being_controller() {
     let pic = pic();
     let proxy = deploy_proxy(&pic);
     let battery = deploy_battery(&pic, 50_000_000_000_000);
-    let target_cycles = 3_000_000_000_000;
-    let target = deploy_target(&pic, target_cycles, &[proxy]);
+    let target = deploy_target(&pic, 3_000_000_000_000, &[proxy]);
+    let threshold = threshold_above(&pic, target);
 
     assert!(
         !pic.get_controllers(target).contains(&battery),
@@ -283,7 +288,7 @@ fn status_proxy_tops_up_without_battery_being_controller() {
         battery,
         target_config(
             target,
-            10_000_000_000_000,
+            threshold,
             TopUpRule::Amount(Nat::from(top_up)),
             BalanceFetcher::StatusProxy(proxy),
         ),
@@ -373,13 +378,14 @@ fn upgrade_persists_targets_and_config() {
 fn low_battery_and_unreachable_target_are_safe() {
     let pic = pic();
     let battery = deploy_battery(&pic, 5_000_000_000_000);
+    let battery_balance = pic.cycle_balance(battery);
     let reserve: ApiResult = update(
         &pic,
         battery,
         controller(),
         "set_config",
         encode_one(BatteryConfig {
-            min_battery_cycles: Nat::from(4_900_000_000_000u64),
+            min_battery_cycles: Nat::from(battery_balance.saturating_sub(1_000_000)),
             tick_interval_secs: 1,
         })
         .unwrap(),
@@ -391,7 +397,7 @@ fn low_battery_and_unreachable_target_are_safe() {
         battery,
         target_config(
             target,
-            10_000_000_000_000,
+            threshold_above(&pic, target),
             TopUpRule::Amount(Nat::from(5_000_000_000_000u64)),
             BalanceFetcher::DirectManagement,
         ),
@@ -508,7 +514,7 @@ fn pause_stops_automatic_top_up() {
         battery,
         target_config(
             target,
-            10_000_000_000_000,
+            threshold_above(&pic, target),
             TopUpRule::Amount(Nat::from(2_000_000_000_000u64)),
             BalanceFetcher::DirectManagement,
         ),
@@ -537,7 +543,7 @@ fn live_rule_change_before_deposit_skips_stale_top_up() {
         battery,
         target_config(
             target,
-            10_000_000_000_000,
+            threshold_above(&pic, target),
             TopUpRule::Amount(Nat::from(2_000_000_000_000u64)),
             BalanceFetcher::DirectManagement,
         ),
@@ -652,7 +658,7 @@ fn per_target_spending_cap_clamps_deposits() {
     let target = deploy_target(&pic, 3_000_000_000_000, &[battery]);
     let mut config = target_config(
         target,
-        10_000_000_000_000,
+        threshold_above(&pic, target),
         TopUpRule::Amount(Nat::from(2_000_000_000_000u64)),
         BalanceFetcher::DirectManagement,
     );
@@ -703,13 +709,15 @@ fn last_balance_stays_at_measured_fetch_value() {
         battery,
         target_config(
             target,
-            10_000_000_000_000,
+            threshold_above(&pic, target),
             TopUpRule::Amount(Nat::from(2_000_000_000_000u64)),
             BalanceFetcher::DirectManagement,
         ),
     );
 
+    let before = pic.cycle_balance(target);
     advance_and_tick(&pic, 2);
+    let after = pic.cycle_balance(target);
     let snapshot = status(&pic, battery);
     let recorded = &snapshot.targets[0];
     let measured = recorded
@@ -724,11 +732,91 @@ fn last_balance_stays_at_measured_fetch_value() {
         .expect("top-up recorded separately");
     assert!(topped > 0);
     assert!(
-        measured < 10_000_000_000_000,
-        "last_balance should remain the freeze-adjusted fetch, not fetch+deposit; measured={measured}"
+        after > before,
+        "target should have received a deposit, before={before} after={after}"
+    );
+    assert!(
+        measured <= before,
+        "last_balance must stay the measured pre-deposit balance, not the post-deposit estimate; measured={measured} before={before} topped={topped} after={after}"
+    );
+    assert!(
+        measured < after.saturating_sub(topped / 2),
+        "deposit must be tracked separately from last_balance; measured={measured} topped={topped} after={after}"
     );
     assert!(recorded.last_balance_timestamp.is_some());
     assert!(recorded.last_top_up_timestamp.is_some());
+    assert!(
+        recorded.last_balance_timestamp <= recorded.last_top_up_timestamp,
+        "balance timestamp is the fetch time; top-up timestamp is recorded separately"
+    );
+}
+
+fn set_status_visibility_public(pic: &PocketIc, canister_id: Principal) {
+    #[derive(CandidType)]
+    #[allow(non_camel_case_types)]
+    enum StatusVisibility {
+        public,
+    }
+    #[derive(CandidType)]
+    struct Settings {
+        status_visibility: Option<StatusVisibility>,
+    }
+    #[derive(CandidType)]
+    struct UpdateSettings {
+        canister_id: Principal,
+        settings: Settings,
+        sender_canister_version: Option<u64>,
+    }
+
+    pic.update_call_with_effective_principal(
+        Principal::management_canister(),
+        RawEffectivePrincipal::CanisterId(canister_id.as_slice().to_vec()),
+        controller(),
+        "update_settings",
+        encode_one(UpdateSettings {
+            canister_id,
+            settings: Settings {
+                status_visibility: Some(StatusVisibility::public),
+            },
+            sender_canister_version: None,
+        })
+        .unwrap(),
+    )
+    .expect("set public status visibility");
+}
+
+#[test]
+fn blackholed_target_with_public_status_still_tops_up() {
+    let pic = pic();
+    let battery = deploy_battery(&pic, 50_000_000_000_000);
+    let target = deploy_target(&pic, 3_000_000_000_000, &[battery]);
+    set_status_visibility_public(&pic, target);
+    pic.set_controllers(target, Some(controller()), vec![])
+        .expect("remove every target controller");
+    assert!(pic.get_controllers(target).is_empty());
+    assert!(!pic.get_controllers(target).contains(&battery));
+
+    let before = pic.cycle_balance(target);
+    let top_up = 2_000_000_000_000u128;
+    register(
+        &pic,
+        battery,
+        target_config(
+            target,
+            before + 1,
+            TopUpRule::Amount(Nat::from(top_up)),
+            BalanceFetcher::DirectManagement,
+        ),
+    );
+
+    advance_and_tick(&pic, 2);
+    let after = pic.cycle_balance(target);
+    let snapshot = status(&pic, battery);
+    assert!(
+        after >= before + top_up - 100_000_000,
+        "public status should keep monitoring a zero-controller target, before={before} after={after} status={snapshot:?}"
+    );
+    assert!(snapshot.targets[0].last_top_up_amount.is_some());
 }
 
 #[test]
@@ -748,7 +836,7 @@ fn proxy_only_controller_still_monitors_and_tops_up() {
         battery,
         target_config(
             target,
-            10_000_000_000_000,
+            threshold_above(&pic, target),
             TopUpRule::Amount(Nat::from(top_up)),
             BalanceFetcher::StatusProxy(proxy),
         ),

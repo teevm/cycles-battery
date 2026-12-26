@@ -22,5 +22,5 @@ serde = { workspace = true }
 [dev-dependencies]
 candid = { workspace = true }
 candid_parser = "0.2"
-pocket-ic = "10.0.0"
+pocket-ic = "16.1.0"
 serde = { workspace = true }
